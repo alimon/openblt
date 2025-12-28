@@ -229,14 +229,6 @@ static bool SocketCanConnect(void)
   struct can_filter rxFilter;
   can_err_mask_t errMask;
 
-  /* This CAN driver does not support CAN FD mode. Cannot connect if CAN FD
-   * mode was requested in the settings.
-   */
-  if (socketCanSettings.brsbaudrate != CANFD_DISABLED)
-  {
-    return false;
-  }
-
   /* Reset the error flag. */
   socketCanErrorDetected = false;
 
@@ -257,6 +249,17 @@ static bool SocketCanConnect(void)
     if ((canSocket = socket(PF_CAN, (int)SOCK_RAW, CAN_RAW)) < 0)
     {
       result = false;
+    }
+
+    /* switch socket to CANFD */
+    if (socketCanSettings.brsbaudrate != CANFD_DISABLED)
+    {
+      int enable = 1;
+      if (setsockopt(canSocket, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &enable, sizeof(enable)) != 0)
+      {
+        close(canSocket);
+        result = false;
+      }
     }
 
     if (result)
@@ -372,10 +375,59 @@ static void SocketCanDisconnect(void)
 ** \return    True if successful, false otherwise.
 **
 ****************************************************************************************/
+static bool _SocketCanClassicTransmit(tCanMsg const * msg)
+{
+  struct can_frame canTxFrame;
+
+  /* Construct the message frame. */
+  canTxFrame.can_id = msg->id;
+  if ((msg->id & CAN_MSG_EXT_ID_MASK) != 0)
+  {
+    canTxFrame.can_id &= ~CAN_MSG_EXT_ID_MASK;
+    canTxFrame.can_id |= CAN_EFF_FLAG;
+  }
+  /* Determine data length with out-of-bounds correction. */
+  uint8_t dataLen = ((msg->len <= CAN_MSG_MAX_LEN) ? msg->len : CAN_MSG_MAX_LEN);
+  /* Set the data length coe (DLC) of the message. */
+  canTxFrame.len = dataLen;
+  for (uint8_t idx = 0; idx < dataLen; idx++)
+  {
+    canTxFrame.data[idx] = msg->data[idx];
+  }
+
+  /* Submit the frame for transmission. */
+  return (write(canSocket, &canTxFrame,  sizeof(struct can_frame)) == (ssize_t)sizeof(struct can_frame));
+}
+
+static bool _SocketCanFDTransmit(tCanMsg const * msg)
+{
+  struct canfd_frame canTxFrame;
+
+  memset(&canTxFrame.data, 0, CAN_MSG_MAX_LEN);
+
+  /* Construct the message frame. */
+  canTxFrame.can_id = msg->id;
+  if ((msg->id & CAN_MSG_EXT_ID_MASK) != 0)
+  {
+    canTxFrame.can_id &= ~CAN_MSG_EXT_ID_MASK;
+    canTxFrame.can_id |= CAN_EFF_FLAG;
+  }
+  /* Determine data length with out-of-bounds correction. */
+  uint8_t dataLen = ((msg->len <= CAN_MSG_MAX_LEN) ? msg->len : CAN_MSG_MAX_LEN);
+  /* Set the data length coe (DLC) of the message. */
+  canTxFrame.len = dataLen;
+  for (uint8_t idx = 0; idx < dataLen; idx++)
+  {
+    canTxFrame.data[idx] = msg->data[idx];
+  }
+
+  /* Submit the frame for transmission. */
+  return (write(canSocket, &canTxFrame,  sizeof(struct canfd_frame)) == (ssize_t)sizeof(struct canfd_frame));
+}
+
 static bool SocketCanTransmit(tCanMsg const * msg)
 {
   bool result = false;
-  struct can_frame canTxFrame;
   tCanEvents volatile const * pEvents;
 
   /* Check parameters. */
@@ -384,43 +436,33 @@ static bool SocketCanTransmit(tCanMsg const * msg)
   /* Only continue with valid parameters. */
   if (msg != NULL) /*lint !e774 */
   {
-    /* Construct the message frame. */
-    canTxFrame.can_id = msg->id;
-    if ((msg->id & CAN_MSG_EXT_ID_MASK) != 0)
+    if (socketCanSettings.brsbaudrate != CANFD_DISABLED)
     {
-      canTxFrame.can_id &= ~CAN_MSG_EXT_ID_MASK;
-      canTxFrame.can_id |= CAN_EFF_FLAG;
+      result = _SocketCanFDTransmit(msg);
     }
-    /* Determine data length with out-of-bounds correction. */
-    uint8_t dataLen = ((msg->len <= CAN_MSG_MAX_LEN) ? msg->len : CAN_MSG_MAX_LEN);
-    /* Set the data length coe (DLC) of the message. */
-    canTxFrame.can_dlc = dataLen;
-    for (uint8_t idx = 0; idx < dataLen; idx++)
+    else
     {
-      canTxFrame.data[idx] = msg->data[idx];
+      result = _SocketCanClassicTransmit(msg);
     }
+  }
 
-    /* Submit the frame for transmission. */
-    if (write(canSocket, &canTxFrame,  sizeof(struct can_frame)) == (ssize_t)sizeof(struct can_frame))
+  if (result) {
+    /* Trigger transmit complete event(s). */
+    pEvents = socketCanEventsList;
+    for (uint32_t idx = 0; idx < socketCanEventsEntries; idx++)
     {
-      /* Update result value to success. */
-      result = true;
-      /* Trigger transmit complete event(s). */
-      pEvents = socketCanEventsList;
-      for (uint32_t idx = 0; idx < socketCanEventsEntries; idx++)
+      if (pEvents != NULL)
       {
-        if (pEvents != NULL)
+        if (pEvents->MsgTxed != NULL)
         {
-          if (pEvents->MsgTxed != NULL)
-          {
-            pEvents->MsgTxed(msg);
-          }
-          /* Move on to the next entry in the list. */
-          pEvents++;
+          pEvents->MsgTxed(msg);
         }
+        /* Move on to the next entry in the list. */
+        pEvents++;
       }
     }
   }
+
   /* Give the result back to the caller. */
   return result;
 } /*** end of SocketCanTransmit ***/
@@ -551,9 +593,19 @@ static void SocketCanStopEventThread(void)
 static void *SocketCanEventThread(void *param)
 {
   bool terminateRequest = false;
-  struct can_frame canRxFrame;
+  struct canfd_frame canRxFrame;
   tCanMsg rxMsg;
   tCanEvents volatile const * pEvents;
+  ssize_t expectedFrameSize;
+  
+  if (socketCanSettings.brsbaudrate != CANFD_DISABLED)
+  {
+    expectedFrameSize = (ssize_t)sizeof(struct canfd_frame);
+  }
+  else
+  {
+    expectedFrameSize = (ssize_t)sizeof(struct can_frame);
+  }
 
   /* Unused parameter. */
   (void)param;
@@ -567,7 +619,7 @@ static void *SocketCanEventThread(void *param)
     UtilCriticalSectionExit();
 
     /* Check if CAN frames were received. */
-    while (read(canSocket, &canRxFrame, sizeof(struct can_frame)) == (ssize_t)sizeof(struct can_frame))
+    while (read(canSocket, &canRxFrame, sizeof(struct canfd_frame)) == expectedFrameSize)
     {
       /* Ignore remote frames */
       if (canRxFrame.can_id & CAN_RTR_FLAG)
@@ -608,7 +660,7 @@ static void *SocketCanEventThread(void *param)
           rxMsg.id &= ~CAN_EFF_FLAG;
           rxMsg.id |= CAN_MSG_EXT_ID_MASK;
         }
-        rxMsg.len = canRxFrame.can_dlc;
+        rxMsg.len = canRxFrame.len;
         for (uint8_t idx = 0; idx < rxMsg.len; idx++)
         {
           rxMsg.data[idx] = canRxFrame.data[idx];
