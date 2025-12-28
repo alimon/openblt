@@ -229,6 +229,7 @@ static bool SocketCanConnect(void)
   struct can_filter rxFilter;
   can_err_mask_t errMask;
 
+#if 0
   /* This CAN driver does not support CAN FD mode. Cannot connect if CAN FD
    * mode was requested in the settings.
    */
@@ -236,6 +237,7 @@ static bool SocketCanConnect(void)
   {
     return false;
   }
+#endif
 
   /* Reset the error flag. */
   socketCanErrorDetected = false;
